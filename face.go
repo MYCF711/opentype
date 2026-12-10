@@ -517,7 +517,7 @@ func (fc *Face) hintedOutline(gid GlyphIndex, contours []contour) []contour {
 		}
 		ends = append(ends, len(pts)-1)
 	}
-	out, err := it.run(pts, instr)
+	out, err := it.run(pts, ends, instr)
 	if err != nil {
 		return contours
 	}

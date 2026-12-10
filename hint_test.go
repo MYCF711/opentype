@@ -812,7 +812,7 @@ func TestIUPSpanBranches(t *testing.T) {
 	cur := func(i int) int32 { return x[i] }
 	orig := func(i int) int32 { return o[i] }
 	setCur := func(i int, v int32) { x[i] = v }
-	it.iupSpan(0, 4, 5, cur, orig, setCur)
+	it.iupSpan(0, 4, 0, 5, cur, orig, setCur)
 	// anchors a=0 (orig200,cur210) b=4 (orig0,cur5) -> lo=0,hi=200,clo=5,chi=210.
 	if x[1] != 310 { // o=300>=hi -> 300+(210-200)
 		t.Errorf("iupSpan o>=hi: %d want 310", x[1])
@@ -972,8 +972,9 @@ func TestNewInterpAndRun(t *testing.T) {
 	}
 	// run: a single point instruction stream (MDAP[round]) snaps the point.
 	pts := []outlinePoint{{x: 1.5, y: 0, on: true}}
+	ends := []int{0} // one contour whose last point is index 0
 	instr := cat(pb(0), []byte{opMDAPr})
-	out, err := it.run(pts, instr)
+	out, err := it.run(pts, ends, instr)
 	if err != nil {
 		t.Fatalf("run: %v", err)
 	}
@@ -1008,7 +1009,7 @@ func TestRunError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newInterp: %v", err)
 	}
-	if _, err := it.run([]outlinePoint{{}}, []byte{0x28}); err == nil {
+	if _, err := it.run([]outlinePoint{{}}, []int{0}, []byte{0x28}); err == nil {
 		t.Fatalf("run should surface the unimplemented-opcode error")
 	}
 }

@@ -155,6 +155,14 @@ type interp struct {
 	dflt   gstate // post-prep default, restored per glyph
 
 	glyphZone []gpoint
+	// glyphEnds holds, for each contour of the current glyph, the index of its
+	// LAST point in glyphZone. TrueType's IUP/IP/SHP are contour-local: a
+	// contour's untouched points interpolate only between anchors of the SAME
+	// contour. Treating the whole zone as one ring (as this interpreter did)
+	// makes a multi-contour glyph interpolate across contour boundaries, which
+	// for CJK glyphs (5-7 contours) collapses real strokes — measured as
+	// cover 0.749 / missing 61 px against the reference on cardName.
+	glyphEnds []int
 	twilight  []gpoint
 	scratch   gpoint // returned for out-of-range point access after setErr
 
@@ -258,14 +266,25 @@ func f26(px float64) int32 { return int32(math.Round(px * 64)) }
 // returns a new slice with the hinted positions. The graphics state is reset to
 // the post-prep default first. The whole slice is treated as a single closed
 // contour for IUP/IP/SHP.
-func (it *interp) run(pts []outlinePoint, instructions []byte) ([]outlinePoint, error) {
+func (it *interp) run(pts []outlinePoint, ends []int, instructions []byte) ([]outlinePoint, error) {
 	it.gstate = it.dflt
 	it.stack = it.stack[:0]
 	it.err = nil
 	for i := range it.twilight {
 		it.twilight[i] = gpoint{}
 	}
-	it.glyphZone = make([]gpoint, len(pts))
+	// The glyph zone carries the four TrueType phantom points after the real
+	// ones (spec: "the phantom points are added to the end of the outline").
+	// Hinting programs address them by index numPoints..numPoints+3 to position
+	// the vertical origin / advance (pp1,pp2) and the horizontal origin /
+	// advance (pp3,pp4); without them any glyph whose instructions touch a
+	// phantom point fails with "point N out of range in zone 1" and the caller
+	// silently falls back to the unhinted outline. Every instructed glyph in
+	// Segoe UI and Microsoft YaHei does touch them, which is why hinting had no
+	// effect on either font.
+	nReal := len(pts)
+	it.glyphEnds = ends
+	it.glyphZone = make([]gpoint, nReal+4)
 	for i, p := range pts {
 		x, y := f26(p.x), f26(p.y)
 		it.glyphZone[i] = gpoint{curX: x, curY: y, origX: x, origY: y, on: p.on}
@@ -273,8 +292,9 @@ func (it *interp) run(pts []outlinePoint, instructions []byte) ([]outlinePoint, 
 	if err := it.exec(instructions, 0); err != nil {
 		return nil, err
 	}
-	out := make([]outlinePoint, len(pts))
-	for i, g := range it.glyphZone {
+	out := make([]outlinePoint, nReal)
+	for i := 0; i < nReal; i++ {
+		g := it.glyphZone[i]
 		out[i] = outlinePoint{x: float64(g.curX) / 64, y: float64(g.curY) / 64, on: g.on}
 	}
 	return out, nil
@@ -1328,52 +1348,83 @@ func (it *interp) doIUP(xAxis bool) {
 		}
 	}
 
+	// Per-contour, not one ring over the whole zone: TrueType's IUP
+	// interpolates untouched points between anchors of the same contour only.
+	// Bounds come from it.glyphEnds (last point index per contour); the four
+	// trailing phantom points are not part of any contour and are skipped.
+	ends := it.glyphEnds
+	if len(ends) == 0 {
+		// No contour information supplied (a caller that built the zone
+		// directly rather than through run): fall back to treating the whole
+		// zone as one contour, which is what this interpreter did before
+		// contour bounds were threaded through.
+		ends = []int{n - 1}
+	}
+	start := 0
+	for _, e := range ends {
+		if e < start || e >= n {
+			start = e + 1
+			continue
+		}
+		it.iupContour(start, e, touched, cur, orig, setCur)
+		start = e + 1
+	}
+}
+
+// iupContour interpolates the untouched points of the contour spanning
+// indices lo..hi inclusive.
+func (it *interp) iupContour(lo, hi int, touched func(int) bool,
+	cur func(int) int32, orig func(int) int32, setCur func(int, int32)) {
+	n := hi - lo + 1
+	if n <= 0 {
+		return
+	}
 	first := -1
-	for i := 0; i < n; i++ {
+	for i := lo; i <= hi; i++ {
 		if touched(i) {
 			first = i
 			break
 		}
 	}
 	if first < 0 {
-		return // nothing touched: leave the contour untouched
+		return // nothing touched in this contour
 	}
 	prev := first
 	for k := 1; k <= n; k++ {
-		i := (first + k) % n
+		i := lo + (first-lo+k)%n
 		if !touched(i) {
 			continue
 		}
-		it.iupSpan(prev, i, n, cur, orig, setCur)
+		it.iupSpan(prev, i, lo, n, cur, orig, setCur)
 		prev = i
 	}
 }
 
-// iupSpan interpolates the untouched points strictly between anchors a and b
-// (indices in a ring of n points), shifting or interpolating each per its
-// original coordinate relative to the two anchors.
-func (it *interp) iupSpan(a, b, n int, cur, orig func(int) int32, setCur func(int, int32)) {
+// iupSpan interpolates the untouched points strictly between anchors a and b of
+// a contour whose points occupy indices lo..lo+n-1, shifting or interpolating
+// each per its original coordinate relative to the two anchors.
+func (it *interp) iupSpan(a, b, lo, n int, cur, orig func(int) int32, setCur func(int, int32)) {
 	oa, ob := orig(a), orig(b)
 	ca, cb := cur(a), cur(b)
-	lo, hi := oa, ob
+	olo, ohi := oa, ob
 	clo, chi := ca, cb
-	if lo > hi {
-		lo, hi, clo, chi = hi, lo, chi, clo
+	if olo > ohi {
+		olo, ohi, clo, chi = ohi, olo, chi, clo
 	}
 	for k := 1; ; k++ {
-		i := (a + k) % n
+		i := lo + (a-lo+k)%n
 		if i == b {
 			break
 		}
 		o := orig(i)
 		switch {
-		case o <= lo:
-			setCur(i, o+(clo-lo))
-		case o >= hi:
-			setCur(i, o+(chi-hi))
+		case o <= olo:
+			setCur(i, o+(clo-olo))
+		case o >= ohi:
+			setCur(i, o+(chi-ohi))
 		default:
-			// lo < o < hi here, so hi-lo is strictly positive.
-			setCur(i, clo+int32(math.Round(float64(o-lo)/float64(hi-lo)*float64(chi-clo))))
+			// olo < o < ohi here, so ohi-olo is strictly positive.
+			setCur(i, clo+int32(math.Round(float64(o-olo)/float64(ohi-olo)*float64(chi-clo))))
 		}
 	}
 }
